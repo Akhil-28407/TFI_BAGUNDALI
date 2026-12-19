@@ -1,0 +1,15 @@
+{
+  "name": "tollywood-auction-league",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Real-time multiplayer Telugu movie auction game",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client install --include=dev && npm --prefix client run build && npm --prefix server install --omit=dev",
+    "start": "npm --prefix server start",
+    "test:e2e": "npm --prefix server run test:e2e"
+  },
+  "engines": { "node": ">=20" }
+}
