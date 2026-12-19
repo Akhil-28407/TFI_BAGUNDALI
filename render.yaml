@@ -1,6 +1,5 @@
 # Render Blueprint — deploys the Node/Express/Socket.IO backend.
-# Option A (recommended, simplest): one service that also serves the built React app.
-# Option B: deploy the client to Vercel as well and set CLIENT_ORIGINS / CLIENT_URL to the Vercel URL.
+# Alternative to Vercel: one service that also serves the built React app.
 services:
   - type: web
     name: tollywood-auction-league

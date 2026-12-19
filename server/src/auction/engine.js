@@ -1,24 +1,17 @@
-// Authoritative auction engine. One in-memory state object per room is the single
-// source of truth while the server runs; every mutation is persisted to MongoDB so
-// rooms survive restarts. Node's single-threaded event loop makes each handler
-// atomic, so two simultaneous bids are always applied one after the other and the
-// second is re-validated against the first.
+// Auction rules. Every method here is a synchronous change to a draft of one room's
+// state; store.js commits the draft to MongoDB only if nobody else changed the room
+// first, then shares it with every server instance. That makes simultaneous bids safe
+// across instances: the loser is re-validated against the winner's committed bid.
+// Nothing here may touch the network: queue events with emit() and writes with effect().
 import crypto from 'node:crypto';
 import { config } from '../config.js';
-import {
-  AuctionRoom,
-  AuctionHistory,
-  AuctionResult,
-  Bid,
-  Movie,
-  Player,
-  Team,
-  User,
-} from '../models/index.js';
+import { AuctionRoom, AuctionHistory, AuctionResult, Bid, Movie, User } from '../models/index.js';
 import { computeLeaderboard, computeStats, normaliseWeights, DEFAULT_WEIGHTS } from './scoring.js';
 
-const ACTIVE = ['lobby', 'live', 'paused', 'unsold-review'];
 const MAX_ACTIVITY = 300;
+const MAX_EVENTS = 40;
+// A deadline missed by this much means no server was watching the room.
+const UNATTENDED_MS = 5000;
 const LOGO_PRESETS = ['🎬', '🦁', '🔥', '👑', '⚔️', '🐯', '🦅', '💎', '🌟', '🎭', '🚀', '🐉', '⚡', '🏆', '🎯', '🌪️'];
 
 export class AuctionError extends Error {}
@@ -79,51 +72,15 @@ function shuffle(arr) {
 
 export class AuctionEngine {
   constructor() {
-    this.rooms = new Map();
     this.movies = new Map();
-    this.timers = new Map(); // code -> { lot, intermission, hostGrace }
-    this.persistTimers = new Map();
-    this.presence = new Map(); // `${code}:${playerId}` -> connection count
-    this.io = null;
   }
 
-  attach(io) {
-    this.io = io;
-  }
-
-  async init() {
+  async loadMovies() {
     const movies = await Movie.find().lean();
     this.movies = new Map(movies.map((m) => [m.movieId, m]));
-    const docs = await AuctionRoom.find({ status: { $in: ACTIVE } }).lean();
-    for (const doc of docs) {
-      const room = doc.state;
-      if (!room?.code) continue;
-      // A restart counts as a host disconnect: preserve the clock and wait for the host.
-      if (room.status === 'live') {
-        if (room.lot?.phase === 'bidding') {
-          room.lot.remainingMs = Math.max(5000, (room.lot.deadline || 0) - Date.now());
-          room.lot.deadline = null;
-        }
-        room.status = 'paused';
-        room.pausedReason = 'host-disconnected';
-      }
-      room.players.forEach((p) => (p.online = false));
-      this.rooms.set(room.code, room);
-    }
-    console.log(`[engine] ${this.movies.size} movies, restored ${this.rooms.size} active rooms`);
   }
 
   // ---------------------------------------------------------------- helpers
-  getRoom(code) {
-    const room = this.rooms.get(String(code));
-    if (!room) throw new AuctionError('Room not found');
-    return room;
-  }
-
-  findRoom(code) {
-    return this.rooms.get(String(code)) || null;
-  }
-
   player(room, playerId) {
     return room.players.find((p) => p.id === playerId) || null;
   }
@@ -142,117 +99,55 @@ export class AuctionEngine {
     if (room.activity.length > MAX_ACTIVITY) room.activity.splice(0, room.activity.length - MAX_ACTIVITY);
   }
 
-  timersFor(code) {
-    if (!this.timers.has(code)) this.timers.set(code, {});
-    return this.timers.get(code);
+  // Events are stored with the room so every instance can deliver them, in order.
+  emit(room, event, payload, to = null) {
+    room.eventSeq += 1;
+    room.events.push({ seq: room.eventSeq, event, to, payload: { ...payload, serverNow: Date.now() } });
+    if (room.events.length > MAX_EVENTS) room.events.splice(0, room.events.length - MAX_EVENTS);
   }
 
-  clearTimer(code, key) {
-    const t = this.timersFor(code);
-    if (t[key]) clearTimeout(t[key]);
-    t[key] = null;
+  // Queues a database write that runs once the room change has been committed.
+  effect(room, fn) {
+    room._effects?.push(fn);
   }
 
-  emit(room, event, payload) {
-    this.io?.to(`room:${room.code}`).emit(event, { ...payload, serverNow: Date.now() });
-  }
-
-  // Coalesces multiple state changes in one tick into a single broadcast.
-  broadcast(room) {
-    room.version = (room.version || 0) + 1;
-    if (room._broadcastQueued) return;
-    room._broadcastQueued = true;
-    setImmediate(() => {
-      room._broadcastQueued = false;
-      this.io?.to(`room:${room.code}`).emit('auction-state-updated', this.snapshot(room));
-    });
-    this.schedulePersist(room);
-  }
-
-  // ---------------------------------------------------------------- persistence
-  schedulePersist(room) {
-    if (this.persistTimers.has(room.code)) return;
-    this.persistTimers.set(
-      room.code,
-      setTimeout(() => {
-        this.persistTimers.delete(room.code);
-        this.persist(room).catch((e) => console.error('[persist]', room.code, e.message));
-      }, 150)
-    );
-  }
-
-  serialise(room) {
-    const { _broadcastQueued, ...rest } = room;
-    return JSON.parse(JSON.stringify(rest));
-  }
-
-  async persist(room) {
-    const state = this.serialise(room);
-    const lot = room.lot;
-    await AuctionRoom.updateOne(
-      { code: room.code },
-      {
-        $set: {
-          name: room.name,
-          hostUserId: room.hostUserId,
-          hostPlayerId: room.hostId,
-          status: room.status,
-          config: room.config,
-          currentMovieId: lot?.movieId || null,
-          currentBid: lot?.currentBid ?? null,
-          highestBidderId: lot?.highestBidderId || null,
-          deadline: lot?.deadline || null,
-          unsoldMovieIds: room.unsold,
-          purchasedMovieIds: room.history.filter((h) => h.status === 'sold' && !h.undone).map((h) => h.movieId),
-          state,
-          ...(room.status === 'ended' ? { endedAt: new Date(room.endedAt) } : {}),
-        },
-      },
-      { upsert: true }
-    );
-    const now = new Date();
-    await Promise.all([
-      Player.bulkWrite(
-        room.players.map((p) => ({
-          updateOne: {
-            filter: { roomCode: room.code, playerId: p.id },
-            update: {
-              $set: { userId: p.userId, name: p.name, isHost: p.id === room.hostId, online: !!p.online, lastSeenAt: now },
-            },
-            upsert: true,
-          },
-        }))
-      ),
-      Team.bulkWrite(
-        room.players.map((p) => {
-          const buys = room.history.filter((h) => h.status === 'sold' && !h.undone && h.winnerId === p.id);
-          return {
-            updateOne: {
-              filter: { roomCode: room.code, playerId: p.id },
-              update: {
-                $set: {
-                  name: p.teamName,
-                  logo: p.logo,
-                  initialPurse: room.config.startingPurse,
-                  purse: p.purse,
-                  spent: room.config.startingPurse - p.purse,
-                  movies: buys.map((h) => ({ movieId: h.movieId, price: h.price, lotNo: h.lotNo })),
-                },
-              },
-              upsert: true,
-            },
-          };
-        })
-      ),
-    ]);
-  }
-
-  async flushAll() {
-    for (const [code, t] of this.persistTimers) {
-      clearTimeout(t);
-      this.persistTimers.delete(code);
+  // When the room next needs attention without any player doing something.
+  nextWake(room) {
+    const times = room.players.filter((p) => p.online && p.awaySince).map((p) => p.awaySince + config.hostGraceMs);
+    if (room.status === 'live') {
+      if (!room.lot) times.push(0);
+      else if (room.lot.phase === 'bidding') times.push(room.lot.deadline);
+      else times.push(room.lot.nextAt);
     }
-    await Promise.all([...this.rooms.values()].map((r) => this.persist(r).catch(() => {})));
+    return times.length ? Math.min(...times) : null;
+  }
+
+  // Applies everything that is due. Any instance may call it; returns false if nothing is.
+  tick(room) {
+    const now = Date.now();
+    let changed = false;
+    // Disconnects first, so a host who left pauses the auction before the lot can close.
+    for (const p of room.players) {
+      if (p.online && p.awaySince && now >= p.awaySince + config.hostGraceMs) {
+        this.markOffline(room, p);
+        changed = true;
+      }
+    }
+    if (room.status !== 'live') return changed;
+    const lot = room.lot;
+    if (!lot || (lot.phase === 'closed' && now >= lot.nextAt)) {
+      this.nextLot(room);
+      return true;
+    }
+    if (lot.phase === 'bidding' && now >= lot.deadline) {
+      if (now > lot.deadline + UNATTENDED_MS) {
+        // Nobody could have bid while no server was running, so give the time back.
+        lot.deadline = now + Math.min(10, room.config.timerSeconds) * 1000;
+        this.log(room, 'system', 'Connection restored; bidding time extended');
+      } else this.closeLot(room);
+      return true;
+    }
+    return changed;
   }
 
   // ---------------------------------------------------------------- snapshot
@@ -342,7 +237,6 @@ export class AuctionEngine {
   async generateCode() {
     for (let i = 0; i < 50; i++) {
       const code = String(crypto.randomInt(100000, 1000000));
-      if (this.rooms.has(code)) continue;
       if (await AuctionRoom.exists({ code })) continue;
       return code;
     }
@@ -390,18 +284,17 @@ export class AuctionEngine {
       ],
       activity: [],
       results: null,
-      version: 0,
+      eventSeq: 0,
+      events: [],
+      version: 1,
     };
     room.pool = this.buildPool(room);
     this.log(room, 'room', `${hostName} created the room`);
-    this.rooms.set(code, room);
-    await AuctionRoom.create({ code, name: room.name, status: 'lobby', hostPlayerId: playerId, hostUserId: room.hostUserId, config: conf, state: this.serialise(room) });
-    await this.persist(room);
+    this.emit(room, 'room-created', { code });
     return { room, playerId, userId: String(user._id) };
   }
 
-  async joinRoom(code, { playerName, teamName, logo }) {
-    const room = this.getRoom(code);
+  joinRoom(room, { playerName, teamName, logo }) {
     playerName = cleanText(playerName, 30);
     teamName = cleanText(teamName, 30);
     if (!playerName) throw new AuctionError('Player name is required');
@@ -410,7 +303,7 @@ export class AuctionEngine {
     if (room.players.length >= room.config.maxPlayers) throw new AuctionError('Room is full');
     if (room.players.some((p) => p.teamName.toLowerCase() === teamName.toLowerCase()))
       throw new AuctionError('That team name is taken');
-    const user = await User.create({ name: playerName });
+    const user = new User({ name: playerName });
     const player = {
       id: crypto.randomUUID(),
       userId: String(user._id),
@@ -422,10 +315,10 @@ export class AuctionEngine {
       online: false,
     };
     room.players.push(player);
+    this.effect(room, () => user.save());
     this.log(room, 'join', `${playerName} joined as ${teamName}`);
     this.emit(room, 'player-joined', { playerId: player.id, name: playerName, teamName });
-    this.broadcast(room);
-    return { room, playerId: player.id, userId: player.userId };
+    return { playerId: player.id, userId: player.userId };
   }
 
   publicInfo(room) {
@@ -446,49 +339,40 @@ export class AuctionEngine {
   }
 
   // ---------------------------------------------------------------- presence
-  connect(code, playerId) {
-    const room = this.findRoom(code);
-    if (!room) return;
-    const key = `${code}:${playerId}`;
-    const n = (this.presence.get(key) || 0) + 1;
-    this.presence.set(key, n);
-    const p = this.player(room, playerId);
-    if (!p) return;
-    const wasOffline = !p.online;
-    p.online = true;
-    if (wasOffline) {
-      this.log(room, 'presence', `${p.name} is online`);
-      this.emit(room, 'player-joined', { playerId, name: p.name, teamName: p.teamName, reconnected: true });
-    }
-    if (playerId === room.hostId) {
-      this.clearTimer(code, 'hostGrace');
-      if (room.status === 'paused' && room.pausedReason === 'host-disconnected') {
-        this.resume(room, 'Host reconnected');
-        return;
+  // `connected` is the set of player ids with a live connection to any instance.
+  // Short gaps (refreshes, Vercel recycling a connection) are only marked, not announced.
+  reconcile(room, connected) {
+    let changed = false;
+    for (const p of room.players) {
+      if (connected.has(p.id)) {
+        if (p.awaySince) {
+          p.awaySince = null;
+          changed = true;
+        }
+        if (!p.online) {
+          p.online = true;
+          changed = true;
+          this.log(room, 'presence', `${p.name} is online`);
+          this.emit(room, 'player-joined', { playerId: p.id, name: p.name, teamName: p.teamName, reconnected: true });
+        }
+      } else if (p.online && !p.awaySince) {
+        p.awaySince = Date.now();
+        changed = true;
       }
     }
-    this.broadcast(room);
+    if (room.status === 'paused' && room.pausedReason === 'host-disconnected' && connected.has(room.hostId)) {
+      this.resume(room, 'Host reconnected');
+      changed = true;
+    }
+    return changed;
   }
 
-  disconnect(code, playerId) {
-    const room = this.findRoom(code);
-    if (!room) return;
-    const key = `${code}:${playerId}`;
-    const n = Math.max(0, (this.presence.get(key) || 1) - 1);
-    this.presence.set(key, n);
-    if (n > 0) return;
-    const p = this.player(room, playerId);
-    if (!p) return;
+  markOffline(room, p) {
     p.online = false;
+    p.awaySince = null;
     this.log(room, 'presence', `${p.name} went offline`);
-    this.emit(room, 'player-left', { playerId, name: p.name, teamName: p.teamName });
-    if (playerId === room.hostId && room.status === 'live') {
-      this.clearTimer(code, 'hostGrace');
-      this.timersFor(code).hostGrace = setTimeout(() => {
-        if (!p.online && room.status === 'live') this.pause(room, 'host-disconnected');
-      }, config.hostGraceMs);
-    }
-    this.broadcast(room);
+    this.emit(room, 'player-left', { playerId: p.id, name: p.name, teamName: p.teamName });
+    if (p.id === room.hostId && room.status === 'live') this.pause(room, 'host-disconnected');
   }
 
   // ---------------------------------------------------------------- lobby
@@ -528,7 +412,6 @@ export class AuctionEngine {
     }
     if (auctionName) room.name = cleanText(auctionName, 60) || room.name;
     this.log(room, 'host', 'Host updated auction settings');
-    this.broadcast(room);
   }
 
   removePlayer(room, hostId, targetId) {
@@ -539,9 +422,8 @@ export class AuctionEngine {
     if (!p) throw new AuctionError('Player not found');
     room.players = room.players.filter((x) => x.id !== targetId);
     this.log(room, 'host', `Host removed ${p.teamName}`);
-    this.io?.to(`player:${room.code}:${targetId}`).emit('kicked', {});
+    this.emit(room, 'kicked', {}, targetId);
     this.emit(room, 'player-left', { playerId: targetId, name: p.name, teamName: p.teamName, removed: true });
-    this.broadcast(room);
   }
 
   // ---------------------------------------------------------------- auction flow
@@ -563,8 +445,6 @@ export class AuctionEngine {
   }
 
   nextLot(room) {
-    this.clearTimer(room.code, 'intermission');
-    this.clearTimer(room.code, 'lot');
     if (room.status !== 'live') return;
     if (!room.queue.length) {
       room.lot = null;
@@ -572,7 +452,6 @@ export class AuctionEngine {
         room.status = 'unsold-review';
         this.log(room, 'system', `All movies auctioned. ${room.unsold.length} unsold awaiting host decision`);
         this.emit(room, 'auction-paused', { reason: 'unsold-review' });
-        this.broadcast(room);
       } else {
         this.end(room, room.hostId, true);
       }
@@ -597,32 +476,17 @@ export class AuctionEngine {
       nextAt: null,
       openedAt: Date.now(),
     };
-    this.scheduleLotTimer(room);
     const title = surprise ? 'a Surprise Movie' : this.movies.get(movieId)?.title;
     this.log(room, 'lot', `Lot #${room.lotCounter}: ${title} (base ₹${room.lot.basePrice} Cr)`);
     const payload = { lotNo: room.lot.lotNo, movieId: surprise ? null : movieId, surprise, deadline: room.lot.deadline };
     this.emit(room, 'next-movie', payload);
     this.emit(room, 'movie-selected', payload);
-    this.broadcast(room);
-  }
-
-  scheduleLotTimer(room) {
-    this.clearTimer(room.code, 'lot');
-    const lot = room.lot;
-    if (!lot || lot.phase !== 'bidding' || !lot.deadline) return;
-    const lotNo = lot.lotNo;
-    const delay = Math.max(0, lot.deadline - Date.now());
-    this.timersFor(room.code).lot = setTimeout(() => {
-      if (room.status !== 'live' || room.lot?.lotNo !== lotNo || room.lot.phase !== 'bidding') return;
-      if (room.lot.deadline - Date.now() > 15) return this.scheduleLotTimer(room);
-      this.closeLot(room, { forceUnsold: false });
-    }, delay);
   }
 
   placeBid(room, playerId, { lotNo, amount }) {
     const reject = (reason) => {
-      Bid.create({ roomCode: room.code, lotNo, movieId: room.lot?.movieId, playerId, amount, accepted: false, reason }).catch(() => {});
-      throw new AuctionError(reason);
+      const record = { roomCode: room.code, lotNo, movieId: room.lot?.movieId, playerId, amount, accepted: false, reason };
+      throw Object.assign(new AuctionError(reason), { effect: () => Bid.create(record) });
     };
     const p = this.player(room, playerId);
     if (!p) throw new AuctionError('You are not part of this auction');
@@ -652,8 +516,8 @@ export class AuctionEngine {
     lot.highestBidderId = playerId;
     lot.bids.push({ playerId, teamName: p.teamName, amount, at: now });
     lot.deadline = now + room.config.timerSeconds * 1000;
-    this.scheduleLotTimer(room);
-    Bid.create({ roomCode: room.code, lotNo: lot.lotNo, movieId: lot.movieId, playerId, teamName: p.teamName, amount, accepted: true }).catch(() => {});
+    const record = { roomCode: room.code, lotNo: lot.lotNo, movieId: lot.movieId, playerId, teamName: p.teamName, amount, accepted: true };
+    this.effect(room, () => Bid.create(record));
     this.log(room, 'bid', `${p.teamName} bid ₹${amount} Cr`);
     this.emit(room, 'new-bid', {
       lotNo: lot.lotNo,
@@ -663,14 +527,12 @@ export class AuctionEngine {
       deadline: lot.deadline,
       bidCount: lot.bids.length,
     });
-    this.broadcast(room);
     return { amount, deadline: lot.deadline };
   }
 
   closeLot(room, { forceUnsold = false, intermissionMs = config.intermissionMs } = {}) {
     const lot = room.lot;
     if (!lot || lot.phase !== 'bidding') return;
-    this.clearTimer(room.code, 'lot');
     const movie = this.movies.get(lot.movieId);
     const entry = {
       lotNo: lot.lotNo,
@@ -697,7 +559,7 @@ export class AuctionEngine {
       this.emit(room, 'movie-unsold', { lotNo: lot.lotNo, movieId: lot.movieId });
     }
     room.history.push(entry);
-    AuctionHistory.create({
+    const record = {
       roomCode: room.code,
       lotNo: entry.lotNo,
       round: entry.round,
@@ -710,18 +572,15 @@ export class AuctionEngine {
       winnerTeamName: lot.result.teamName || null,
       bidCount: entry.bids.length,
       bids: entry.bids,
-    }).catch((e) => console.error('[history]', e.message));
+    };
+    this.effect(room, () => AuctionHistory.create(record));
     lot.phase = 'closed';
     lot.deadline = null;
     lot.nextAt = Date.now() + intermissionMs;
-    this.timersFor(room.code).intermission = setTimeout(() => this.nextLot(room), intermissionMs);
-    this.broadcast(room);
   }
 
   pause(room, reason = 'host') {
     if (room.status !== 'live') throw new AuctionError('Auction is not live');
-    this.clearTimer(room.code, 'lot');
-    this.clearTimer(room.code, 'intermission');
     if (room.lot?.phase === 'bidding') {
       room.lot.remainingMs = Math.max(3000, room.lot.deadline - Date.now());
       room.lot.deadline = null;
@@ -730,7 +589,6 @@ export class AuctionEngine {
     room.pausedReason = reason;
     this.log(room, 'host', reason === 'host' ? 'Host paused the auction' : 'Auction paused: host disconnected');
     this.emit(room, 'auction-paused', { reason });
-    this.broadcast(room);
   }
 
   resume(room, note = 'Host resumed the auction') {
@@ -743,8 +601,6 @@ export class AuctionEngine {
     if (lot?.phase === 'bidding') {
       lot.deadline = Date.now() + (lot.remainingMs || room.config.timerSeconds * 1000);
       lot.remainingMs = null;
-      this.scheduleLotTimer(room);
-      this.broadcast(room);
     } else {
       this.nextLot(room);
     }
@@ -766,10 +622,8 @@ export class AuctionEngine {
     }
     this.closeLot(room, { forceUnsold: true, intermissionMs: wasPaused ? 0 : 2500 });
     if (wasPaused) {
-      this.clearTimer(room.code, 'intermission');
       room.status = 'paused';
       room.pausedReason = 'host';
-      this.broadcast(room);
     }
   }
 
@@ -777,8 +631,6 @@ export class AuctionEngine {
     if (!['live', 'paused', 'unsold-review'].includes(room.status)) throw new AuctionError('Nothing to undo right now');
     const last = [...room.history].reverse().find((h) => !h.undone);
     if (!last) throw new AuctionError('No auction result to undo');
-    this.clearTimer(room.code, 'lot');
-    this.clearTimer(room.code, 'intermission');
     last.undone = true;
     const movie = this.movies.get(last.movieId);
     if (last.status === 'sold') {
@@ -793,10 +645,9 @@ export class AuctionEngine {
     room.lot = null;
     room.status = 'paused';
     room.pausedReason = 'host';
-    AuctionHistory.updateOne({ roomCode: room.code, lotNo: last.lotNo }, { $set: { undone: true } }).catch(() => {});
+    this.effect(room, () => AuctionHistory.updateOne({ roomCode: room.code, lotNo: last.lotNo }, { $set: { undone: true } }));
     this.log(room, 'host', `Host undid lot #${last.lotNo} (${movie.title}); it will be re-auctioned next`);
     this.emit(room, 'auction-paused', { reason: 'host', undo: last.lotNo });
-    this.broadcast(room);
   }
 
   reauction(room, movieIds) {
@@ -811,7 +662,7 @@ export class AuctionEngine {
       room.status = 'live';
       this.emit(room, 'auction-resumed', { reauction: ids.length });
       this.nextLot(room);
-    } else this.broadcast(room);
+    }
   }
 
   skipUnsold(room, movieIds) {
@@ -820,22 +671,18 @@ export class AuctionEngine {
     room.skipped.push(...ids);
     this.log(room, 'host', `Host skipped ${ids.length} unsold movie(s)`);
     if (room.status === 'unsold-review' && !room.unsold.length) this.end(room, room.hostId, true);
-    else this.broadcast(room);
+   
   }
 
   end(room, playerId, auto = false) {
     this.assertHost(room, playerId);
     if (room.status === 'ended') throw new AuctionError('Auction already ended');
     if (room.status === 'lobby') throw new AuctionError('Auction has not started');
-    this.clearTimer(room.code, 'lot');
-    this.clearTimer(room.code, 'intermission');
-    this.clearTimer(room.code, 'hostGrace');
     if (room.lot?.phase === 'bidding') {
       // Settle the open lot: award it if anyone bid.
       const wasStatus = room.status;
       room.status = 'live';
       this.closeLot(room, { intermissionMs: 0 });
-      this.clearTimer(room.code, 'intermission');
       room.status = wasStatus;
     }
     room.lot = null;
@@ -846,7 +693,7 @@ export class AuctionEngine {
     const stats = computeStats(room);
     room.results = { ...board, winner: board.teams[0] || null, stats };
     this.log(room, 'system', auto ? 'All movies done — auction complete' : 'Host ended the auction');
-    AuctionResult.updateOne(
+    const saveResult = () => AuctionResult.updateOne(
       { roomCode: room.code },
       {
         $set: {
@@ -860,9 +707,9 @@ export class AuctionEngine {
         },
       },
       { upsert: true }
-    ).catch((e) => console.error('[result]', e.message));
+    );
+    this.effect(room, saveResult);
     this.emit(room, 'auction-ended', { winner: room.results.winner });
-    this.broadcast(room);
   }
 
   // ---------------------------------------------------------------- host dispatcher

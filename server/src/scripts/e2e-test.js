@@ -3,7 +3,11 @@
 // Usage: SERVER_URL=http://localhost:4000 npm run test:e2e
 import { io } from 'socket.io-client';
 
-const BASE = process.env.SERVER_URL || 'http://localhost:4000';
+// SERVER_URL may list several instances (comma-separated) sharing one database; requests
+// and players are then spread across them, as they would be on Vercel.
+const SERVERS = (process.env.SERVER_URL || 'http://localhost:4000').split(',');
+let turn = 0;
+const nextServer = () => SERVERS[turn++ % SERVERS.length];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let passed = 0;
 let failed = 0;
@@ -17,7 +21,7 @@ function check(name, cond, detail = '') {
 }
 
 async function http(method, path, body, token) {
-  const res = await fetch(`${BASE}/api${path}`, {
+  const res = await fetch(`${nextServer()}/api${path}`, {
     method,
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
@@ -35,7 +39,7 @@ class Client {
   }
   connect() {
     return new Promise((resolve, reject) => {
-      this.socket = io(BASE, { auth: { token: this.token }, transports: ['websocket'], forceNew: true });
+      this.socket = io(nextServer(), { path: '/api/socket.io', auth: { token: this.token }, transports: ['websocket'], forceNew: true });
       this.socket.onAny((event, payload) => {
         this.events.push({ event, payload, at: Date.now() });
         if (event === 'auction-state-updated') this.state = payload;
@@ -81,7 +85,7 @@ class Client {
 }
 
 async function main() {
-  console.log(`Testing against ${BASE}\n`);
+  console.log(`Testing against ${SERVERS.join(', ')}\n`);
   const health = await http('GET', '/health');
   check('Server healthy with ≥150 movies', health.json.movies >= 150, `${health.json.movies} movies`);
 
@@ -235,6 +239,7 @@ async function main() {
   check('Undo refunds the last sale and pauses', u.ok && p3Purse === 50 && afterUndo.status === 'paused', `purse ${before} -> ${p3Purse}`);
   await host2.host('resume');
   await host2.waitState((s) => s.status === 'live' && s.lot?.phase === 'bidding');
+  await p3.waitState((s) => s.version >= host2.state.version && s.lot?.phase === 'bidding');
   const r4 = await p3.bid(p3.state.lot.basePrice);
   check('Undone movie re-auctioned and bought again', r4.ok, r4.error);
   await host2.host('next'); // hammer down immediately

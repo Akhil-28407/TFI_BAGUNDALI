@@ -4,7 +4,7 @@
 
 - **Frontend:** React 19, Vite, Tailwind CSS v4, React Router, Framer Motion, Socket.IO client, canvas-confetti
 - **Backend:** Node.js, Express, Socket.IO, MongoDB + Mongoose, JWT session tokens, QR codes (`qrcode`)
-- **Hosting:** one Render/Railway web service, or Vercel (frontend) + Render/Railway (backend), with MongoDB Atlas
+- **Hosting:** one Vercel project (frontend and backend) with MongoDB Atlas. Also runs on any Node host
 
 ---
 
@@ -19,7 +19,7 @@
 | Live auction | Poster, details, base price, highest bid and bidder, server-synced countdown, bidder count, +1/+2/+5/+10 Cr and custom bids, live bid feed, SOLD/UNSOLD animations, synthesized sound effects |
 | Rules (server-enforced) | Minimum increment, purse limit, no outbidding yourself, no duplicate ownership, team cap, stale-lot and rapid-duplicate protection, atomic handling of simultaneous bids |
 | Host controls | Start, pause, resume, sell now/next, mark unsold, undo last result (refund + re-auction), re-auction selected/all unsold, skip unsold, end auction, activity log |
-| Resilience | Host disconnect auto-pauses (2.5 s grace) and auto-resumes on return; players refresh and reconnect without losing anything; state persisted to MongoDB and restored after a server restart |
+| Resilience | Host disconnect auto-pauses (5 s grace) and auto-resumes on return; players refresh and reconnect without losing anything; state persisted to MongoDB and shared by all server instances, so a restart or crash loses nothing |
 | Dashboards | Per-team purse, spend, movies, avg rating, genre diversity, most expensive, live score; poster gallery sortable by price, year, rating, genre |
 | History & stats | Every lot with base/final price, winner, bid count and full bid timeline; spend and bids per team, highest sale, most contested |
 | Results | Weighted leaderboard, bonuses, best and most expensive purchase, winner celebration with confetti, CSV/JSON download, print to PDF, public results page, "Previous Auction Results" on the home page |
@@ -63,7 +63,7 @@ Terminal 1, the API and Socket.IO on :4000 (seeds the movies automatically):
 npm run dev:server
 ```
 
-Terminal 2, the React app on :5173 (proxies `/api` and `/socket.io` to :4000):
+Terminal 2, the React app on :5173 (proxies `/api`, including WebSockets, to :4000):
 
 ```bash
 npm run dev:client
@@ -79,32 +79,24 @@ With a server running, the end-to-end suite drives **three independent socket cl
 SERVER_URL=http://localhost:4000 npm run test:e2e
 ```
 
+`SERVER_URL` also accepts several comma-separated instances that share one database, which is how Vercel runs the app. `server/src/scripts/stress-test.js` has six teams bidding at once and checks that nothing is sold twice and every purse adds up. Both create rooms in whichever database the server uses, so point test servers at a separate one.
+
 ---
 
-## Deploy publicly (play from anywhere)
+## Deploy to Vercel
 
-### 1. MongoDB Atlas
-Create a free cluster, add a database user, allow network access (`0.0.0.0/0` for Render/Railway), and copy the connection string, e.g. `mongodb+srv://user:pass@cluster.mongodb.net/tollywood_auction`.
+1. **Atlas:** create a database user limited to `readWrite` on `tollywood_auction`. Under Network Access allow `0.0.0.0/0` (Vercel has no fixed addresses).
+2. **GitHub:** push this folder to a repo.
+3. **Vercel:** Add New → Project → import the repo. Leave **Root Directory** as the repo root and don't change the build settings; `vercel.json` has them.
+4. Add the environment variables `MONGODB_URI` (ending in `/tollywood_auction?...`) and `JWT_SECRET` (a long random string), then deploy.
+5. Check `https://<your-app>.vercel.app/api/health`. It should show `"movies":227`.
 
-### 2a. One service on Render (simplest)
-The backend serves the built React app, so everything is same-origin with no CORS setup.
+The function runs in Mumbai (`bom1`), next to the Atlas cluster. If the cluster moves, change `regions` in `vercel.json`.
 
-1. Push this folder to a GitHub repo.
-2. In Render, choose **New → Blueprint** and pick the repo (it reads `render.yaml`). Or create a **Web Service** with:
-   - Build command: `npm run build`
-   - Start command: `npm start`
-   - Health check path: `/api/health`
-3. Environment variables: `NODE_ENV=production`, `MONGODB_URI=<atlas uri>`, `JWT_SECRET=<long random string>`.
-4. Open `https://<your-service>.onrender.com`. Share the room code, link or QR with friends on any network.
+**Limits to know about:** Vercel cuts connections after 300 s, so the server recycles each one at about 4 minutes, between movies when it can, and players reconnect within a moment. Open connections count towards the plan's function usage, so close the tabs after a game.
 
-Railway works the same way: same build/start commands and env vars. `RAILWAY_PUBLIC_DOMAIN` is allowed automatically.
-
-### 2b. Vercel frontend + Render/Railway backend
-1. Deploy the backend as above. Set `CLIENT_ORIGINS=https://<your-app>.vercel.app` and `CLIENT_URL=https://<your-app>.vercel.app` (CLIENT_URL is used for invite links and QR codes).
-2. In Vercel, import the repo with **Root Directory** `client`, framework Vite. Set `VITE_SERVER_URL=https://<your-backend>.onrender.com`. `client/vercel.json` already rewrites routes for the SPA.
-3. Redeploy both. Socket.IO connects to the backend over WebSocket (falling back to polling).
-
-> Render's free plan sleeps after inactivity; the first request takes ~30–60 s to wake it. Use a paid instance for game nights.
+### Other hosts
+Any host that runs a Node process works too: build with `npm run build`, start with `npm start`, and set the same variables plus `NODE_ENV=production`. `render.yaml` is ready for Render.
 
 ### Environment variables
 
@@ -114,8 +106,9 @@ Railway works the same way: same build/start commands and env vars. `RAILWAY_PUB
 | `JWT_SECRET` | server | Signs player session tokens (**required in production**) |
 | `CLIENT_ORIGINS` | server | Comma-separated allowed frontend origins (split deploys) |
 | `CLIENT_URL` | server | Public frontend URL for invite links / QR codes |
+| `SOCKET_MAX_AGE_MS` | server | When to recycle connections (230000 on Vercel, otherwise off) |
 | `PORT` | server | Defaults to 4000 |
-| `INTERMISSION_MS`, `HOST_GRACE_MS` | server | Pause after each lot (4500) / host-disconnect grace (2500) |
+| `INTERMISSION_MS`, `HOST_GRACE_MS` | server | Pause after each lot (4500) / disconnect grace (5000) |
 | `VITE_SERVER_URL` | client | Backend URL when the frontend is hosted separately |
 
 ---
@@ -128,15 +121,20 @@ client/  React SPA
   src/components   Lobby · Stage (poster, countdown, bid panel, SOLD overlay) · HostControls
                    Panels (teams, bid feed, dashboard, history, unsold, stats, activity) · EndScreen
   src/hooks        useAuction (socket, state, server clock offset)
+api/index.mjs  Vercel entry point
 server/  Express + Socket.IO
-  src/auction/engine.js    authoritative room state machine, timers, validation, persistence
+  src/auction/engine.js    auction rules: bids, lots, host actions, what is due and when
+  src/auction/store.js     shared room state in MongoDB, timers, presence, instance sync
+  src/app.js               Express + Socket.IO server, used by index.js and Vercel
   src/auction/scoring.js   leaderboard + statistics
   src/routes/api.js        REST: rooms, join, session, invite/QR, pool, bids, results, movies
   src/socket.js            authenticated sockets, bid + host action handlers
   src/models               User, Movie, AuctionRoom, Player, Team, Bid, AuctionHistory, AuctionResult
 ```
 
-**How sync works:** the server holds one in-memory state object per room and is the only source of truth. Every change is validated there, broadcast as `auction-state-updated` (plus the specific events `room-created`, `player-joined`, `player-left`, `auction-started`, `auction-paused`, `auction-resumed`, `movie-selected`, `new-bid`, `bid-rejected`, `movie-sold`, `movie-unsold`, `next-movie`, `auction-ended`), and written to MongoDB. Countdowns use a **server deadline timestamp**. Clients only display it, correcting for their clock offset with a `time:sync` round-trip. Node handles one event at a time, so two simultaneous bids are applied in order and the second is re-validated against the first; two teams can never win the same lot.
+**How sync works:** MongoDB holds each room's state and is the only source of truth, because players in one room may be connected to different server instances. A change is validated against a copy of the room and saved only if the room's revision hasn't moved; otherwise it is re-validated against the newer state. That is why two teams can never win the same lot, even when they bid on different instances. Instances follow each other's changes through a MongoDB change stream (with polling as a fallback) and send `auction-state-updated` plus the specific events (`new-bid`, `movie-sold`, …) to their own players.
+
+Countdowns use a saved **deadline timestamp**. Every instance with players in the room arms a timer for it, and the revision check lets exactly one of them close the lot. Clients only display the time, corrected for clock differences.
 
 **Sessions:** creating or joining a room returns a JWT bound to that player and room. It's kept in the tab's `sessionStorage`, so a refresh reconnects as the same team, and in `localStorage` for "Continue as…". Sockets without a valid token for an existing room are refused. Browsers never store auction state.
 

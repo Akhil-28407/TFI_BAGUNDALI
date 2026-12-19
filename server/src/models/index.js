@@ -39,6 +39,8 @@ const AuctionRoomSchema = new Schema(
     name: String,
     hostUserId: String,
     hostPlayerId: String,
+    // Incremented by every change; a write only succeeds against the revision it read.
+    rev: { type: Number, default: 1 },
     status: { type: String, index: true },
     config: Schema.Types.Mixed,
     currentMovieId: String,
@@ -62,6 +64,7 @@ const PlayerSchema = new Schema(
     isHost: Boolean,
     online: Boolean,
     lastSeenAt: Date,
+    rev: Number,
   },
   { timestamps: true }
 );
@@ -77,10 +80,19 @@ const TeamSchema = new Schema(
     purse: Number,
     spent: Number,
     movies: [{ movieId: String, price: Number, lotNo: Number }],
+    rev: Number,
   },
   { timestamps: true }
 );
 TeamSchema.index({ roomCode: 1, playerId: 1 }, { unique: true });
+
+// One document per live socket on any server instance; used for online/offline status.
+const ConnectionSchema = new Schema({
+  _id: String,
+  roomCode: { type: String, index: true },
+  playerId: String,
+  seenAt: { type: Date, expires: 120 },
+});
 
 const BidSchema = new Schema(
   {
@@ -135,6 +147,7 @@ export const Movie = model('Movie', MovieSchema);
 export const AuctionRoom = model('AuctionRoom', AuctionRoomSchema);
 export const Player = model('Player', PlayerSchema);
 export const Team = model('Team', TeamSchema);
+export const Connection = model('Connection', ConnectionSchema);
 export const Bid = model('Bid', BidSchema);
 export const AuctionHistory = model('AuctionHistory', AuctionHistorySchema);
 export const AuctionResult = model('AuctionResult', AuctionResultSchema);

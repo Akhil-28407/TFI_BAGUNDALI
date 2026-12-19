@@ -33,8 +33,10 @@ export function useAuction(code, token, { onEvent } = {}) {
     if (!token) return undefined;
     const socket = io(SERVER_URL || undefined, {
       auth: { token },
+      path: '/api/socket.io',
+      transports: ['websocket'], // Vercel does not support Socket.IO's long-polling
       reconnection: true,
-      reconnectionDelay: 800,
+      reconnectionDelay: 200,
       reconnectionDelayMax: 4000,
     });
     socketRef.current = socket;
@@ -47,12 +49,18 @@ export function useAuction(code, token, { onEvent } = {}) {
       });
     };
 
+    let dropTimer;
     socket.on('connect', () => {
+      clearTimeout(dropTimer);
       setConnected(true);
       sync();
       socket.emit('state:request', null, (s) => s && setState(s));
     });
-    socket.on('disconnect', () => setConnected(false));
+    // The server recycles connections every few minutes; only show gaps people would notice.
+    socket.on('disconnect', () => {
+      clearTimeout(dropTimer);
+      dropTimer = setTimeout(() => setConnected(false), 2000);
+    });
     socket.on('connect_error', (err) => {
       if (['unauthorised', 'not-in-room', 'room-not-found'].includes(err.message)) {
         setFatal(err.message);
@@ -78,6 +86,7 @@ export function useAuction(code, token, { onEvent } = {}) {
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(iv);
+      clearTimeout(dropTimer);
       document.removeEventListener('visibilitychange', onVisible);
       socket.close();
     };
@@ -87,8 +96,20 @@ export function useAuction(code, token, { onEvent } = {}) {
     (event, payload) =>
       new Promise((resolve) => {
         const s = socketRef.current;
-        if (!s?.connected) return resolve({ ok: false, error: 'Reconnecting to the server…' });
-        s.timeout(8000).emit(event, payload, (err, res) => resolve(err ? { ok: false, error: 'Server did not respond' } : res));
+        const send = () =>
+          s.timeout(8000).emit(event, payload, (err, res) => resolve(err ? { ok: false, error: 'Server did not respond' } : res));
+        if (!s) return resolve({ ok: false, error: 'Not connected' });
+        if (s.connected) return send();
+        // Mid-reconnect: wait briefly instead of losing the bid.
+        const onConnect = () => {
+          clearTimeout(t);
+          send();
+        };
+        const t = setTimeout(() => {
+          s.off('connect', onConnect);
+          resolve({ ok: false, error: 'Reconnecting to the server…' });
+        }, 3000);
+        s.once('connect', onConnect);
       }),
     []
   );

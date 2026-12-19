@@ -16,6 +16,7 @@ export const config = {
     ...(process.env.CLIENT_ORIGINS || 'http://localhost:5173').split(','),
     // Hosting platforms expose the service's own public URL; allow it automatically.
     process.env.RENDER_EXTERNAL_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL && `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`,
     process.env.RAILWAY_PUBLIC_DOMAIN && `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`,
   ]
     .map((s) => (s || '').trim().replace(/\/$/, ''))
@@ -24,6 +25,9 @@ export const config = {
   clientUrl: process.env.CLIENT_URL || '',
   // Pause between a lot closing and the next movie appearing (ms).
   intermissionMs: Number(process.env.INTERMISSION_MS) || 4500,
-  // Grace period before pausing when the host disconnects (covers page refreshes).
-  hostGraceMs: Number(process.env.HOST_GRACE_MS) || 2500,
+  // How long anyone may drop out before counting as offline (covers refreshes and recycled connections).
+  hostGraceMs: Number(process.env.HOST_GRACE_MS) || 5000,
+  // Vercel cuts every connection at 300 s, so recycle sockets earlier, between movies if possible.
+  socketMaxAgeMs: Number(process.env.SOCKET_MAX_AGE_MS) || (process.env.VERCEL ? 230_000 : 0),
+  socketForceMs: Number(process.env.SOCKET_FORCE_MS) || 45_000,
 };
