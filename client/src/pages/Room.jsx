@@ -7,6 +7,7 @@ import { useCatalog } from '../lib/catalog';
 import { sound } from '../lib/sound';
 import { cr } from '../lib/format';
 import { Brand, MuteButton, Spinner, TeamLogo, useToast, Modal } from '../components/ui';
+import MusicPlayer, { useMusic, MusicButton } from '../components/MusicPlayer';
 import Lobby from '../components/Lobby';
 import { Stage, ResultOverlay } from '../components/Stage';
 import HostControls from '../components/HostControls';
@@ -22,6 +23,7 @@ export default function Room() {
   const [overlay, setOverlay] = useState(null);
   const overlayTimer = useRef(null);
   const meRef = useRef(session?.playerId);
+  const music = useMusic();
 
   useEffect(() => {
     if (!session) navigate(`/join/${code}`, { replace: true });
@@ -108,22 +110,22 @@ export default function Room() {
             {connected ? 'Live' : 'Reconnecting'}
           </span>
           <span className="chip hidden font-mono sm:inline-flex">#{code}</span>
+          <MusicButton music={music} />
           <MuteButton />
         </div>
       </div>
     </header>
   );
 
+  let view;
   if (room.status === 'lobby') {
-    return (
+    view = (
       <div>
         {header}
         <Lobby room={room} me={me} isHost={isHost} hostAction={hostAction} code={code} token={session.token} catalog={catalog} connected={connected} />
       </div>
     );
-  }
-
-  if (room.status === 'ended' && room.results) {
+  } else if (room.status === 'ended' && room.results) {
     const history = room.history
       .filter((h) => !h.undone)
       .map((h) => ({
@@ -135,7 +137,7 @@ export default function Room() {
         winnerTeam: room.players.find((p) => p.id === h.winnerId)?.teamName,
         bidCount: h.bids.length,
       }));
-    return (
+    view = (
       <div>
         {header}
         <EndScreen auctionName={room.name} code={code} teams={room.results.teams} weights={room.results.weights} catalog={catalog} history={history} />
@@ -144,9 +146,18 @@ export default function Room() {
         </div>
       </div>
     );
+  } else {
+    view = <AuctionView {...{ room, me, isHost, now, placeBid, hostAction, catalog, header, overlay }} />;
   }
 
-  return <AuctionView {...{ room, me, isHost, now, placeBid, hostAction, catalog, header, overlay }} />;
+  // The player sits outside the views so a song keeps playing from lobby to results.
+  return (
+    <>
+      {/* on desktop the player floats, so leave room to scroll buttons clear of it */}
+      <div className={music.open ? 'lg:pb-[370px]' : ''}>{view}</div>
+      {music.open && <MusicPlayer music={music} raised={isHost && !['lobby', 'ended'].includes(room.status)} />}
+    </>
+  );
 }
 
 const TABS = [

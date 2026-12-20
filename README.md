@@ -24,6 +24,12 @@
 | History & stats | Every lot with base/final price, winner, bid count and full bid timeline; spend and bids per team, highest sale, most contested |
 | Results | Weighted leaderboard, bonuses, best and most expensive purchase, winner celebration with confetti, CSV/JSON download, print to PDF, public results page, "Previous Auction Results" on the home page |
 
+## Sound and songs
+
+- Effects (bids, countdown, gavel, results) are generated in the browser. 🔊 mutes everything.
+- **🎵 Songs** in the auction room plays Telugu hits through YouTube's official embedded player, on that device only. YouTube may show ads.
+- Edit the list in `client/src/lib/songs.js`: add the 11-character id from a YouTube link, plus the title and film.
+
 ## Scoring
 
 Every factor is normalized to 0–100, then combined with the host's weights (default 40/30/20/10):

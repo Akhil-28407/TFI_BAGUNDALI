@@ -102,7 +102,7 @@ export function MuteButton() {
     <button
       onClick={() => sound.setMuted(!muted)}
       className="rounded-full border border-white/10 bg-white/5 p-2 text-sm hover:bg-white/10"
-      title={muted ? 'Unmute sound effects' : 'Mute sound effects'}
+      title={muted ? 'Unmute all sound' : 'Mute all sound'}
       aria-label={muted ? 'Unmute' : 'Mute'}
     >
       {muted ? '🔇' : '🔊'}
