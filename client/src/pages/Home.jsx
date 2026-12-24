@@ -204,9 +204,6 @@ export default function Home() {
         </div>
       </section>
 
-      <footer className="border-t border-white/5 py-8 text-center text-xs text-white/35">
-        Tollywood Auction League · A fan-made game. Movie data is for entertainment; posters © their respective owners, via Wikipedia.
-      </footer>
     </div>
   );
 }

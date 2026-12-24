@@ -8,6 +8,7 @@ import { sound } from '../lib/sound';
 import { cr } from '../lib/format';
 import { Brand, MuteButton, Spinner, TeamLogo, useToast, Modal } from '../components/ui';
 import MusicPlayer, { useMusic, MusicButton } from '../components/MusicPlayer';
+import Footer from '../components/Footer';
 import Lobby from '../components/Lobby';
 import { Stage, ResultOverlay } from '../components/Stage';
 import HostControls from '../components/HostControls';
@@ -123,6 +124,7 @@ export default function Room() {
       <div>
         {header}
         <Lobby room={room} me={me} isHost={isHost} hostAction={hostAction} code={code} token={session.token} catalog={catalog} connected={connected} />
+        <Footer />
       </div>
     );
   } else if (room.status === 'ended' && room.results) {
@@ -144,6 +146,7 @@ export default function Room() {
         <div className="pb-12 text-center">
           <button onClick={() => navigate('/')} className="btn-ghost">← Back to home</button>
         </div>
+        <Footer />
       </div>
     );
   } else {
